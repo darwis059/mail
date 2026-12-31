@@ -27,7 +27,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt -p flectar-mail-core -p flectar-mail --check
       - name: Test Exchange accounts and data folders
-        run: cargo test -p flectar-mail-core --lib --locked -- exchange ews config::
+        run: 'cargo test -p flectar-mail-core --lib --locked -- exchange ews config::'
 
   build:
     strategy:
