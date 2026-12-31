@@ -81,28 +81,28 @@ def check(binary, output=None):
 def check_mode(binary, output, preexec):
     mode = " without Landlock" if preexec else ""
     data = fixture()
-    for index, zoom in [(0, 100), (1, 100), (0, 200)]:
+    for index, size in [(0, (1440, 1440)), (1, (1440, 1440)), (0, (2880, 2880)), (1, (4898, 4898)), (0, (777, 776)), (0, (1440, 400))]:
         start = time.monotonic()
-        result = subprocess.run([binary, "--render-pdf-page"], input=struct.pack("<III", index, zoom, len(data)) + data, capture_output=True, timeout=22, preexec_fn=preexec)
+        result = subprocess.run([binary, "--render-pdf-page"], input=struct.pack("<IIII", index, *size, len(data)) + data, capture_output=True, timeout=22, preexec_fn=preexec)
         assert result.returncode == 0, (result.returncode, result.stderr.decode(errors="replace"))
         magic, count, width, height = struct.unpack("<4sIII", result.stdout[:16])
         # The first page brings the sizes of all pages.
         sizes = 8 * count if index == 0 else 0
         pixels = result.stdout[16 + sizes:]
-        assert magic == b"FPD2" and count == 2
+        assert magic == b"FPD3" and count == 2
         assert result.stdout[16:16 + sizes] == struct.pack("<ff", 200, 200) * (sizes // 8)
-        assert max(width, height) == 1440 * zoom // 100
-        assert 0 < width <= 2880 and 0 < height <= 2880
+        # A size of nearly the page's shape is filled, and another holds it.
+        assert (width, height) == (size if abs(size[0] - size[1]) <= 1 else (min(size),) * 2), (width, height)
         assert len(pixels) == width * height * 4
         center = pixels[(height // 2 * width + width // 2) * 4:][:4]
         expected = (26, 102, 204, 255) if index == 0 else (204, 51, 26, 255)
         assert all(abs(a - b) <= 1 for a, b in zip(center, expected)), center
-        print(f"Page {index + 1} at {zoom}%{mode}: {width}x{height}, {time.monotonic() - start:.3f}s")
-        if output and index == 0 and zoom == 100: png(output, width, height, pixels)
-    for payload in [struct.pack("<III", 9, 100, len(data)) + data, struct.pack("<III", 0, 100, 4) + b"oops", struct.pack("<III", 0, 100, 16 * 1024 * 1024 + 1), struct.pack("<III", 0, 999, 0), b"short"]:
+        print(f"Page {index + 1} {mode or "drawn"}: {width}x{height}, {time.monotonic() - start:.3f}s")
+        if output and index == 0 and size[0] == 1440 == size[1]: png(output, width, height, pixels)
+    for payload in [struct.pack("<IIII", 9, 100, 100, len(data)) + data, struct.pack("<IIII", 0, 100, 100, 4) + b"oops", struct.pack("<IIII", 0, 100, 100, 16 * 1024 * 1024 + 1), struct.pack("<IIII", 0, 5761, 1, len(data)) + data, struct.pack("<IIII", 0, 5760, 5760, len(data)) + data, struct.pack("<IIII", 0, 0, 10, len(data)) + data, b"short"]:
         result = subprocess.run([binary, "--render-pdf-page"], input=payload, capture_output=True, timeout=22, preexec_fn=preexec)
         assert result.returncode != 0 and not result.stdout
-    print(f"PASS{mode}: pages, zoom, bitmap bounds, colors, malformed input and oversized requests")
+    print(f"PASS{mode}: pages, sizes, bitmap bounds, colors, malformed input and oversized requests")
 
 
 if __name__ == "__main__":

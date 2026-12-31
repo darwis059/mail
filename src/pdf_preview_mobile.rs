@@ -4,7 +4,7 @@
 //! parsing and individual render operations are not forcibly interruptible.
 //! The engine stays loaded after first use; documents, bitmaps and input bytes
 //! are dropped after each job. No form environment, JavaScript or XFA is started.
-use super::{MAX_DOCUMENT_BYTES, MAX_PAGES, Page, dimensions};
+use super::{MAX_DOCUMENT_BYTES, MAX_PAGES, Page, dimensions, fitted};
 use pdfium_render::prelude::*;
 use std::{
     path::PathBuf,
@@ -71,11 +71,15 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub(crate) async fn render(data: Arc<Vec<u8>>, index: u32, zoom: u32) -> Result<Page, String> {
-    if data.is_empty() || data.len() > MAX_DOCUMENT_BYTES || !(50..=200).contains(&zoom) {
+pub(crate) async fn render(
+    data: Arc<Vec<u8>>,
+    index: u32,
+    size: (u32, u32),
+) -> Result<Page, String> {
+    if data.is_empty() || data.len() > MAX_DOCUMENT_BYTES || dimensions(size.0, size.1).is_err() {
         return Err("This PDF exceeds the preview limit. Download it to view locally.".into());
     }
-    run_job(move |cancellation| render_page(&data, index, zoom, cancellation)).await
+    run_job(move |cancellation| render_page(&data, index, size, cancellation)).await
 }
 
 async fn run_job(
@@ -114,22 +118,13 @@ async fn run_job(
     result
 }
 
-fn page_dimensions(width: f32, height: f32, zoom: u32) -> Result<(u32, u32), String> {
-    if !width.is_finite()
-        || !height.is_finite()
-        || width <= 0.0
-        || height <= 0.0
-        || !(50..=200).contains(&zoom)
-    {
-        return Err("Invalid PDF page dimensions.".into());
-    }
-    let width = f64::from(width);
-    let height = f64::from(height);
-    // The zoom goes by the longest side, so a tall page grows with it too.
-    let scale = f64::from((1024 * zoom / 100).min(MOBILE_EDGE)) / width.max(height);
-    let w = (width * scale).round().clamp(1.0, f64::from(MOBILE_EDGE)) as u32;
-    let h = (height * scale).round().clamp(1.0, f64::from(MOBILE_EDGE)) as u32;
-    Ok((w, h))
+/// The bitmap for a page within `size`, which a phone's memory bounds.
+fn page_dimensions(width: f32, height: f32, size: (u32, u32)) -> Result<(u32, u32), String> {
+    fitted(
+        width,
+        height,
+        (size.0.min(MOBILE_EDGE), size.1.min(MOBILE_EDGE)),
+    )
 }
 
 // The callback borrows Cancellation for the synchronous Start/Continue call.
@@ -174,7 +169,7 @@ impl Drop for Progress<'_> {
 fn render_page(
     data: &[u8],
     index: u32,
-    zoom: u32,
+    size: (u32, u32),
     cancellation: &Cancellation,
 ) -> Result<Page, String> {
     cancellation.check()?;
@@ -232,7 +227,7 @@ fn render_page(
         let (width, height) = page_dimensions(
             bindings.FPDF_GetPageWidthF(page.0),
             bindings.FPDF_GetPageHeightF(page.0),
-            zoom,
+            size,
         )?;
         let mut pixels = vec![255u8; dimensions(width, height)?];
         // FPDFBitmap_BGRA = 4; stride is explicit and storage is at most 16 MiB.
@@ -304,14 +299,14 @@ mod tests {
             (1.0, f32::MAX),
             (f32::MIN_POSITIVE, 1.0),
         ] {
-            for zoom in [50, 100, 150, 200] {
-                let (w, h) = page_dimensions(w, h, zoom).unwrap();
+            for edge in [512, 1024, 2048, 4096] {
+                let (w, h) = page_dimensions(w, h, (edge, edge)).unwrap();
                 assert!(w > 0 && h > 0 && w <= MOBILE_EDGE && h <= MOBILE_EDGE);
                 assert!(dimensions(w, h).unwrap() <= 16 * 1024 * 1024);
             }
         }
         for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            assert!(page_dimensions(invalid, 1.0, 100).is_err());
+            assert!(page_dimensions(invalid, 1.0, (100, 100)).is_err());
         }
     }
     #[test]
@@ -373,8 +368,8 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            for (index, zoom) in [(0, 100), (1, 100), (0, 200)] {
-                let page = render(data.clone(), index, zoom).await.unwrap();
+            for (index, edge) in [(0, 1024), (1, 1024), (0, 2048)] {
+                let page = render(data.clone(), index, (edge, edge)).await.unwrap();
                 assert_eq!(page.count, 2);
                 assert_eq!(page.index, index);
                 assert_eq!(page.sizes.len(), if index == 0 { 2 } else { 0 });
@@ -388,7 +383,7 @@ mod tests {
                 for (a, b) in page.pixels[center..center + 4].iter().zip(expected) {
                     assert!(a.abs_diff(b) <= 1);
                 }
-                assert_eq!(page.width, 1024 * zoom / 100);
+                assert_eq!(page.width, edge);
                 assert!(
                     page.pixels[..(page.width * page.height / 3 * 4) as usize]
                         .as_chunks::<4>()
@@ -400,18 +395,22 @@ mod tests {
                     "standard PDF font should render visible text"
                 );
                 if index == 0
-                    && zoom == 100
+                    && edge == 1024
                     && let Some(path) = std::env::var_os("FLECTAR_TEST_PDF_RGBA")
                 {
                     std::fs::write(path, &page.pixels).unwrap();
                 }
             }
-            assert!(render(data.clone(), 9, 100).await.is_err());
-            assert!(render(data, 0, 999).await.is_err());
-            assert!(render(Arc::new(b"bad PDF".to_vec()), 0, 100).await.is_err());
+            assert!(render(data.clone(), 9, (100, 100)).await.is_err());
+            assert!(render(data, 0, (0, 999)).await.is_err());
+            assert!(
+                render(Arc::new(b"bad PDF".to_vec()), 0, (100, 100))
+                    .await
+                    .is_err()
+            );
             let cancelled = Cancellation::new();
             cancelled.cancelled.store(true, Ordering::Release);
-            assert!(render_page(b"bad PDF", 0, 100, &cancelled).is_err());
+            assert!(render_page(b"bad PDF", 0, (100, 100), &cancelled).is_err());
         });
     }
 }

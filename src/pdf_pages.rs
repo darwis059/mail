@@ -4,24 +4,28 @@
 //! height from the start. Only the pages in view and one on each side of them
 //! have a sheet and a bitmap. The others are let go of, so a long document
 //! takes about as much memory as a short one. Pages are drawn one at a time,
-//! those in view first, and no sharper than their size on the screen needs.
+//! those in view first, with exactly the pixels they show at, so the screen
+//! doesn't scale them. Zoomed in, those beside the view are drawn smaller.
 use crate::PdfSheet;
 use crate::documents::{DocumentFuture, run_request};
-use crate::pdf_preview::{PAGE_EDGE, Page};
+use crate::pdf_preview::{PAGE_EDGE, Page, bounded};
 use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    ops::RangeInclusive,
-    rc::Rc,
-    sync::Arc,
+    cell::RefCell, collections::BTreeMap, ops::RangeInclusive, rc::Rc, sync::Arc, time::Duration,
 };
 
-/// The zoom steps a page is drawn in, in percent of its natural size.
-const RASTER_STEP: u32 = 50;
-const MOST_RASTER: u32 = 200;
+/// The width and height of a bitmap.
+type Size = (u32, u32);
 
-type Renderer = Box<dyn Fn(Arc<Vec<u8>>, u32, u32) -> DocumentFuture<Page>>;
+/// A page beside the view is as sharp as those in it up to this many pixels,
+/// 16 MB, so scrolling at the usual zoom only brings sharp pages into view.
+const BESIDE_PIXELS: u32 = 4_000_000;
+
+/// How long the zoom has to stay before pages are drawn again for it. Until
+/// then the bitmaps they have are scaled.
+const ZOOM_SETTLES: Duration = Duration::from_millis(150);
+
+type Renderer = Box<dyn Fn(Arc<Vec<u8>>, u32, Size) -> DocumentFuture<Page>>;
 
 /// What the preview shows of the document, in logical pixels of its content.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,13 +126,20 @@ impl Layout {
         }
     }
 
-    /// The zoom that draws `page` as sharp as the screen shows it.
-    fn raster(&self, page: u32, view: &Viewport) -> u32 {
-        let edge = self.width.max(self.page_height(page)) * view.zoom * view.density;
-        let steps = (edge / PAGE_EDGE as f32 * 100.0 / RASTER_STEP as f32 - 0.01).ceil();
-        (steps.max(1.0) as u32)
-            .saturating_mul(RASTER_STEP)
-            .min(MOST_RASTER)
+    /// The bitmap that `page` needs to be as sharp as the screen, or a smaller
+    /// one if it is only beside the view and that would be large.
+    fn bitmap(&self, page: u32, view: &Viewport, in_view: bool) -> Size {
+        let scale = view.zoom * view.density;
+        let (width, height) = (
+            (self.width * scale).round(),
+            (self.page_height(page) * scale).round(),
+        );
+        let sharp = bounded(width, height);
+        if in_view || sharp.0 * sharp.1 <= BESIDE_PIXELS {
+            return sharp;
+        }
+        let smaller = PAGE_EDGE as f32 / width.max(height);
+        bounded((width * smaller).round(), (height * smaller).round())
     }
 }
 
@@ -138,10 +149,12 @@ struct Document {
     /// The pages with a sheet.
     window: RangeInclusive<u32>,
     page: u32,
-    /// Bitmaps of pages in the window, with the zoom they were drawn at.
-    drawn: BTreeMap<u32, (u32, Image)>,
-    /// Pages that couldn't be drawn. They get another try when they come back.
-    failed: BTreeSet<u32>,
+    /// Bitmaps of pages in the window, with the size that was asked for.
+    drawn: BTreeMap<u32, (Size, Image)>,
+    /// Pages that couldn't be drawn, and at which size. One without any bitmap
+    /// gets another try when it comes back, and one with a bitmap keeps that
+    /// until it needs yet another size.
+    failed: BTreeMap<u32, Size>,
     /// The page a button went to, and the scroll position it left. Near the end
     /// of a document that page can't reach the middle, and still is the one.
     chosen: Option<(u32, f32)>,
@@ -170,14 +183,24 @@ impl Document {
         }
     }
 
-    /// The page to draw next, and how sharp.
-    fn next(&self, view: &Viewport) -> Option<(u32, u32)> {
-        self.layout
-            .in_view(view)
+    /// The page to draw next, and how large. While the zoom changes, that is
+    /// only one that has no bitmap yet.
+    fn next(&self, view: &Viewport, zooming: bool) -> Option<(u32, Size)> {
+        let in_view = self.layout.in_view(view);
+        in_view
+            .clone()
             .chain(self.window.clone())
-            .filter(|page| self.window.contains(page) && !self.failed.contains(page))
-            .map(|page| (page, self.layout.raster(page, view)))
-            .find(|(page, raster)| self.drawn.get(page).is_none_or(|(drawn, _)| drawn < raster))
+            .filter(|page| self.window.contains(page))
+            .map(|page| {
+                let size = self.layout.bitmap(page, view, in_view.contains(&page));
+                (page, size)
+            })
+            .find(|(page, size)| match self.drawn.get(page) {
+                None => !self.failed.contains_key(page),
+                Some((drawn, _)) => {
+                    !zooming && drawn != size && self.failed.get(page) != Some(size)
+                }
+            })
     }
 }
 
@@ -189,6 +212,8 @@ struct State {
     viewport: Option<Viewport>,
     /// A page is being drawn. Dropping this stops it.
     drawing: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The zoom or the display's scale changed a moment ago.
+    zooming: bool,
 }
 
 /// The document a preview shows. It lives on the UI thread.
@@ -200,6 +225,7 @@ pub(crate) struct PdfPages {
     tell: Box<dyn Fn(String)>,
     sheets: Rc<VecModel<PdfSheet>>,
     state: RefCell<State>,
+    zoomed: slint::Timer,
 }
 
 impl PdfPages {
@@ -210,7 +236,7 @@ impl PdfPages {
     ) -> Rc<Self> {
         Self::with_renderer(
             runtime,
-            Box::new(|data, page, zoom| Box::pin(crate::pdf_preview::render(data, page, zoom))),
+            Box::new(|data, page, size| Box::pin(crate::pdf_preview::render(data, page, size))),
             show,
             tell,
         )
@@ -229,6 +255,7 @@ impl PdfPages {
             tell: Box::new(tell),
             sheets: Rc::default(),
             state: RefCell::default(),
+            zoomed: slint::Timer::default(),
         })
     }
 
@@ -249,8 +276,8 @@ impl PdfPages {
             layout: Layout::new(page.count.max(1), &page.sizes, first),
             window: 0..=0,
             page: 0,
-            drawn: BTreeMap::from([(page.index, (MOST_RASTER, bitmap(&page)))]),
-            failed: BTreeSet::new(),
+            drawn: BTreeMap::from([(page.index, ((page.width, page.height), bitmap(&page)))]),
+            failed: BTreeMap::new(),
             chosen: None,
         };
         let shown = document.shown();
@@ -268,6 +295,7 @@ impl PdfPages {
 
     /// Lets go of the document and stops drawing it.
     pub(crate) fn close(&self) {
+        self.zoomed.stop();
         {
             let mut state = self.state.borrow_mut();
             let revision = state.revision + 1;
@@ -289,15 +317,29 @@ impl PdfPages {
         if !usable || view.height <= 0.0 || view.zoom <= 0.0 {
             return;
         }
-        {
+        let zoomed = {
             let mut state = self.state.borrow_mut();
-            state.viewport = Some(view);
+            let before = state.viewport.replace(view);
+            let zoomed = before
+                .is_some_and(|before| (before.zoom, before.density) != (view.zoom, view.density));
+            state.zooming |= zoomed;
             if let Some(document) = &mut state.document
                 && let Ok(page) = u32::try_from(chosen)
                 && page < document.layout.count()
             {
                 document.chosen = Some((page, view.top));
             }
+            zoomed
+        };
+        if zoomed {
+            let pages = Rc::downgrade(self);
+            self.zoomed
+                .start(slint::TimerMode::SingleShot, ZOOM_SETTLES, move || {
+                    if let Some(pages) = pages.upgrade() {
+                        pages.state.borrow_mut().zooming = false;
+                        pages.draw();
+                    }
+                });
         }
         self.update();
     }
@@ -329,7 +371,7 @@ impl PdfPages {
             let window = in_view.start().saturating_sub(1)..=(in_view.end() + 1).min(last);
             let sheets = (window != document.window).then(|| {
                 document.drawn.retain(|page, _| window.contains(page));
-                document.failed.retain(|page| window.contains(page));
+                document.failed.retain(|page, _| window.contains(page));
                 document.window = window.clone();
                 window.map(|page| document.sheet(page)).collect::<Vec<_>>()
             });
@@ -354,10 +396,10 @@ impl PdfPages {
         let (Some(document), Some(view)) = (&state.document, &state.viewport) else {
             return;
         };
-        let Some((page, raster)) = document.next(view) else {
+        let Some((page, size)) = document.next(view, state.zooming) else {
             return;
         };
-        let render = (self.render)(document.data.clone(), page, raster);
+        let render = (self.render)(document.data.clone(), page, size);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         state.drawing = Some(stop);
         drop(state);
@@ -371,12 +413,12 @@ impl PdfPages {
         let pages = Rc::downgrade(self);
         run_request(&self.runtime, request, move |result| {
             if let Some(pages) = pages.upgrade() {
-                pages.drew(revision, page, raster, result);
+                pages.drew(revision, page, size, result);
             }
         });
     }
 
-    fn drew(self: &Rc<Self>, revision: u64, page: u32, raster: u32, result: Result<Page, String>) {
+    fn drew(self: &Rc<Self>, revision: u64, page: u32, size: Size, result: Result<Page, String>) {
         let (sheet, error) = {
             let mut state = self.state.borrow_mut();
             if state.revision != revision {
@@ -391,13 +433,16 @@ impl PdfPages {
             } else {
                 match result {
                     Ok(drawn) => {
-                        document.drawn.insert(page, (raster, bitmap(&drawn)));
+                        document.failed.remove(&page);
+                        document.drawn.insert(page, (size, bitmap(&drawn)));
                         let row = (page - document.window.start()) as usize;
                         (Some((row, document.sheet(page))), None)
                     }
                     Err(error) => {
-                        document.failed.insert(page);
-                        (None, Some(error))
+                        document.failed.insert(page, size);
+                        // A page that only stays less sharp isn't told of.
+                        let empty = !document.drawn.contains_key(&page);
+                        (None, empty.then_some(error))
                     }
                 }
             }

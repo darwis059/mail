@@ -96,7 +96,9 @@ pub(crate) async fn preview(data: Vec<u8>, media: &str, name: &str) -> Result<Pr
             return Err("This file does not look like a PDF. Download it to view locally.".into());
         }
         let data = Arc::new(data);
-        return crate::pdf_preview::render(data.clone(), 0, 200)
+        // The preview asks for it again once it knows the size it shows at.
+        let edge = crate::pdf_preview::PAGE_EDGE;
+        return crate::pdf_preview::render(data.clone(), 0, (edge, edge))
             .await
             .map(|page| Preview::Pdf(data, page));
     }
@@ -138,7 +140,7 @@ pub(crate) async fn preview(data: Vec<u8>, media: &str, name: &str) -> Result<Pr
 const PREVIEW_PIXELS: f64 = 1800.0 * 1400.0;
 
 /// The size a picture's preview shrinks to, keeping its shape, when it has more
-/// pixels than `PREVIEW_PIXELS` or a side longer than a PDF page's. `None` keeps
+/// pixels than `PREVIEW_PIXELS` or a side longer than `MAX_EDGE`. `None` keeps
 /// the picture at its own size.
 fn scaled_down_size(width: u32, height: u32) -> Option<(u32, u32)> {
     let (w, h) = (f64::from(width), f64::from(height));

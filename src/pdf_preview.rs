@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
-/// The longest side of a preview bitmap, for PDF pages and pictures alike.
+/// The longest side of a picture's preview.
 pub(crate) const MAX_EDGE: u32 = 2880;
 #[cfg(desktop)]
 /// The longest side of a page at 100%.
@@ -16,9 +16,17 @@ pub(crate) const MAX_EDGE: u32 = 2880;
 pub(crate) const PAGE_EDGE: u32 = 1440;
 #[cfg(mobile)]
 pub(crate) const PAGE_EDGE: u32 = 1024;
+/// The longest side of a page's bitmap, and the most pixels it has. An A4 page
+/// at 300% on a display at 125% is as sharp as the display within them, and
+/// takes 82 MB.
+#[cfg(desktop)]
+const MAX_PAGE_EDGE: u32 = 5760;
+#[cfg(mobile)]
+const MAX_PAGE_EDGE: u32 = 2048;
+const MAX_PAGE_PIXELS: u32 = 24_000_000;
 /// A preview of a longer document would spend too long on its page sizes.
 const MAX_PAGES: u32 = 20_000;
-const MAGIC: &[u8; 4] = b"FPD2";
+const MAGIC: &[u8; 4] = b"FPD3";
 /// The argument that starts the desktop executable as the PDF worker.
 #[cfg(desktop)]
 const WORKER: &str = "--render-pdf-page";
@@ -35,16 +43,66 @@ pub(crate) struct Page {
 }
 
 fn dimensions(width: u32, height: u32) -> Result<usize, String> {
-    if width == 0 || height == 0 || width > MAX_EDGE || height > MAX_EDGE {
+    if width == 0
+        || height == 0
+        || width > MAX_PAGE_EDGE
+        || height > MAX_PAGE_EDGE
+        || width * height > MAX_PAGE_PIXELS
+    {
         return Err("PDF page exceeds the preview pixel limit.".into());
     }
     Ok(width as usize * height as usize * 4)
 }
 
+/// The size of the bitmap for a page that shows at `width` by `height` pixels:
+/// that size, or the largest of its shape within the limits.
+pub(crate) fn bounded(width: f32, height: f32) -> (u32, u32) {
+    let (width, height) = (f64::from(width.max(1.0)), f64::from(height.max(1.0)));
+    let edge = f64::from(MAX_PAGE_EDGE);
+    let scale = (edge / width.max(height))
+        .min((f64::from(MAX_PAGE_PIXELS) / (width * height)).sqrt())
+        .min(1.0);
+    // Rounded down, a page at the limit stays within it.
+    let side = |length: f64| {
+        let length = length * scale;
+        let whole = if scale < 1.0 {
+            length.floor()
+        } else {
+            length.round()
+        };
+        whole.clamp(1.0, edge) as u32
+    };
+    (side(width), side(height))
+}
+
+/// The bitmap for a page of `width` by `height` points within `size`. A page
+/// of that shape fills it to the pixel, so the screen shows it unscaled.
+fn fitted(width: f32, height: f32, size: (u32, u32)) -> Result<(u32, u32), String> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err("Invalid PDF page dimensions.".into());
+    }
+    dimensions(size.0, size.1)?;
+    let (width, height) = (f64::from(width), f64::from(height));
+    let scale = (f64::from(size.0) / width).min(f64::from(size.1) / height);
+    let side = |length: f64, whole: u32| {
+        let length = length * scale;
+        if f64::from(whole) - length <= 1.0 {
+            whole
+        } else {
+            (length.round() as u32).max(1)
+        }
+    };
+    Ok((side(width, size.0), side(height, size.1)))
+}
+
 #[cfg(desktop)]
-pub(crate) async fn render(data: Arc<Vec<u8>>, index: u32, zoom: u32) -> Result<Page, String> {
+pub(crate) async fn render(
+    data: Arc<Vec<u8>>,
+    index: u32,
+    size: (u32, u32),
+) -> Result<Page, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if data.len() > MAX_DOCUMENT_BYTES || !(50..=200).contains(&zoom) {
+    if data.len() > MAX_DOCUMENT_BYTES || dimensions(size.0, size.1).is_err() {
         return Err("This PDF exceeds the preview limit. Download it to view locally.".into());
     }
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -78,10 +136,12 @@ pub(crate) async fn render(data: Arc<Vec<u8>>, index: u32, zoom: u32) -> Result<
             .write_all(&index.to_le_bytes())
             .await
             .map_err(|e| e.to_string())?;
-        input
-            .write_all(&zoom.to_le_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
+        for side in [size.0, size.1] {
+            input
+                .write_all(&side.to_le_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         input
             .write_all(&(data.len() as u32).to_le_bytes())
             .await
@@ -198,11 +258,11 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut input = std::io::stdin().lock();
-    let mut header = [0u8; 12];
+    let mut header = [0u8; 16];
     input.read_exact(&mut header)?;
     let number = |start| u32::from_le_bytes(header[start..start + 4].try_into().unwrap());
-    let (index, zoom, length) = (number(0), number(4), number(8) as usize);
-    if length > MAX_DOCUMENT_BYTES || !(50..=200).contains(&zoom) {
+    let (index, size, length) = (number(0), (number(4), number(8)), number(12) as usize);
+    if length > MAX_DOCUMENT_BYTES || dimensions(size.0, size.1).is_err() {
         return Err("Invalid PDF request".into());
     }
     let mut data = vec![0; length];
@@ -231,12 +291,10 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let page = document.pages().get(index.try_into()?)?;
-    // The zoom goes by the longest side, so a tall page grows with it too.
-    let edge = (PAGE_EDGE * zoom / 100).min(MAX_EDGE) as i32;
+    let (width, height) = fitted(page.width().value, page.height().value, size)?;
     let config = PdfRenderConfig::new()
-        .set_target_width(edge)
-        .set_maximum_width(edge)
-        .set_maximum_height(edge);
+        .set_target_width(width as i32)
+        .set_target_height(height as i32);
     let bitmap = page.render_with_config(&config)?;
     let (width, height) = (bitmap.width() as u32, bitmap.height() as u32);
     let expected = dimensions(width, height)?;
@@ -428,7 +486,40 @@ mod tests {
     fn reject_unbounded_renderer_dimensions() {
         assert!(dimensions(0, 10).is_err());
         assert!(dimensions(u32::MAX, u32::MAX).is_err());
-        assert!(dimensions(MAX_EDGE + 1, 1).is_err());
+        assert!(dimensions(MAX_PAGE_EDGE + 1, 1).is_err());
+        assert!(dimensions(MAX_PAGE_EDGE, MAX_PAGE_EDGE).is_err());
         assert_eq!(dimensions(1440, 1920).unwrap(), 11_059_200);
+    }
+
+    #[test]
+    fn a_page_has_the_pixels_it_shows_at_within_the_limits() {
+        assert_eq!(bounded(1018.4, 1440.0), (1018, 1440));
+        // A4 at 300% on a display at 125%.
+        assert_eq!(bounded(3818.2, 5400.0), (3818, 5400));
+        for (width, height) in [
+            (8640.0, 6109.0),
+            (6109.0, 8640.0),
+            (5760.0, 5760.0),
+            (1e9, 1.0),
+            (0.0, f32::MAX),
+        ] {
+            let (w, h) = bounded(width, height);
+            assert!(dimensions(w, h).is_ok(), "{width} by {height}");
+        }
+        assert_eq!(bounded(8640.0, 6109.0), (5760, 4072));
+
+        // A4 fills a size of its shape to the pixel, whichever side rounds.
+        for width in 700..760 {
+            let height = (width as f32 * 841.92 / 595.32).round() as u32;
+            assert_eq!(
+                fitted(595.32, 841.92, (width, height)).unwrap(),
+                (width, height)
+            );
+        }
+        // Another shape keeps its own.
+        assert_eq!(fitted(200.0, 100.0, (1440, 1440)).unwrap(), (1440, 720));
+        assert!(fitted(f32::NAN, 1.0, (10, 10)).is_err());
+        assert!(fitted(1.0, 0.0, (10, 10)).is_err());
+        assert!(fitted(1.0, 1.0, (0, 10)).is_err());
     }
 }

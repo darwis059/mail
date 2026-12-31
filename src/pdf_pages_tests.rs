@@ -65,23 +65,28 @@ fn the_page_in_the_middle_counts_and_at_the_ends_the_first_and_the_last() {
 }
 
 #[test]
-fn a_page_is_drawn_as_sharp_as_it_shows() {
-    let layout = Layout::new(1, &[], (200.0, 100.0));
-    for (zoom, density, raster) in [
-        (0.1, 1.0, 50),
-        (0.5, 1.0, 50),
-        (0.54, 1.0, 100),
-        (0.54, 2.0, 150),
-        (1.0, 1.0, 100),
-        (3.0, 1.0, 200),
-        (3.0, 3.0, 200),
-    ] {
+fn a_page_is_drawn_with_the_pixels_it_shows_at() {
+    // A4 is 1018 by 1440 px at 100%.
+    let layout = Layout::new(1, &[], (595.32, 841.92));
+    let size = |zoom, density, in_view| {
         let view = Viewport {
             density,
             ..view(0.0, 500.0, zoom)
         };
-        assert_eq!(layout.raster(0, &view), raster, "{zoom} {density}");
-    }
+        layout.bitmap(0, &view, in_view)
+    };
+    assert_eq!(size(0.1, 1.0, true), (102, 144));
+    assert_eq!(size(0.91, 1.0, true), (927, 1310));
+    assert_eq!(size(2.26, 1.0, true), (2301, 3254));
+    assert_eq!(size(3.0, 1.25, true), (3818, 5400));
+    // Beyond the limit it is scaled up again.
+    let (width, height) = size(3.0, 2.0, true);
+    assert!(height <= 5760 && width * height <= 24_000_000);
+
+    // Beside the view it is as sharp at the usual zoom, and small beyond.
+    assert_eq!(size(0.91, 1.25, false), size(0.91, 1.25, true));
+    assert_eq!(size(2.26, 1.0, false), (1018, 1440));
+    assert_eq!(size(3.0, 1.25, false), (1018, 1440));
 }
 
 mod preview {
@@ -141,12 +146,16 @@ const HEIGHT: u32 = 600;
 /// A page that can't be drawn.
 const BROKEN: u32 = 30;
 
-/// A page twice as wide as high, in a color of its own.
-fn fake(index: u32, count: u32) -> Page {
+/// A page twice as wide as high, in a color of its own. Its columns are blue and
+/// not by turns, which scaling would mix.
+fn fake(index: u32, count: u32, (width, height): Size) -> Page {
+    let columns = [[index as u8, 100, 200, 255], [index as u8, 100, 0, 255]];
     Page {
-        pixels: [index as u8, 100, 200, 255].repeat(8),
-        width: 4,
-        height: 2,
+        pixels: (0..width * height)
+            .flat_map(|pixel| columns[(pixel % width % 2) as usize])
+            .collect(),
+        width,
+        height,
         count,
         index,
         sizes: vec![(200.0, 100.0); if index == 0 { count as usize } else { 0 }],
@@ -159,7 +168,7 @@ struct Reader {
     pages: Rc<PdfPages>,
     events: mpsc::Receiver<Event>,
     /// The pages asked of the renderer since the last look.
-    asked: Arc<Mutex<Vec<(u32, u32)>>>,
+    asked: Arc<Mutex<Vec<(u32, Size)>>>,
     told: Rc<RefCell<Vec<String>>>,
     seen: Rc<Cell<Viewport>>,
     _runtime: tokio::runtime::Runtime,
@@ -188,13 +197,13 @@ impl Reader {
         let (log, errors, weak) = (asked.clone(), told.clone(), ui.as_weak());
         let pages = PdfPages::with_renderer(
             runtime.handle(),
-            Box::new(move |_, page, zoom| {
-                log.lock().unwrap().push((page, zoom));
+            Box::new(move |_, page, size| {
+                log.lock().unwrap().push((page, size));
                 Box::pin(async move {
                     if page == BROKEN {
                         Err("A broken page.".into())
                     } else {
-                        Ok(fake(page, 40))
+                        Ok(fake(page, 40, size))
                     }
                 })
             }),
@@ -218,13 +227,14 @@ impl Reader {
         })));
         let seen = Rc::new(Cell::new(view(0.0, 0.0, 0.0)));
         let (weak, last) = (Rc::downgrade(&pages), seen.clone());
+        let display = window.clone();
         ui.on_view_pages(move |top, height, zoom, gap, chosen| {
             let view = Viewport {
                 top,
                 height,
                 zoom,
                 gap,
-                density: 1.0,
+                density: display.scale_factor(),
             };
             last.set(view);
             weak.upgrade().unwrap().view(view, chosen);
@@ -263,7 +273,9 @@ impl Reader {
                 event();
                 came = true;
             }
-            let busy = came || self.pages.state.borrow().drawing.is_some();
+            let state = self.pages.state.borrow();
+            let busy = came || state.drawing.is_some() || state.zooming;
+            drop(state);
             still = if busy || self.seen.get() != before {
                 0
             } else {
@@ -296,6 +308,18 @@ impl Reader {
             assert_eq!(drawn, sheet.page as u32 != BROKEN, "page {}", sheet.page);
         }
         assert!(document.drawn.len() <= sheets.len());
+    }
+
+    /// The page two thirds down the window, which shows pixel by pixel.
+    fn unscaled(&self) -> u8 {
+        let start = ((HEIGHT * 2 / 3) * WIDTH + WIDTH / 2) as usize;
+        let row = &self.draw()[start..start + 40];
+        for pair in row.windows(2) {
+            assert_eq!((pair[0].r, pair[0].g), (pair[1].r, 100));
+            let blue = [pair[0].b, pair[1].b];
+            assert!(blue == [0, 200] || blue == [200, 0], "{row:?}");
+        }
+        row[0].r
     }
 
     fn click(&self, x: f32, y: f32) {
@@ -359,7 +383,7 @@ impl Reader {
         page as f32 * view.gap + layout.offsets[page as usize] * view.zoom
     }
 
-    fn asked(&self) -> Vec<(u32, u32)> {
+    fn asked(&self) -> Vec<(u32, Size)> {
         std::mem::take(&mut *self.asked.lock().unwrap())
     }
 }
@@ -369,13 +393,19 @@ fn a_document_scrolls_from_one_page_to_the_next() {
     use slint::platform::Key;
     let reader = Reader::new();
     let ui = &reader.ui;
-    reader.pages.open(Arc::new(Vec::new()), fake(0, 40));
+    reader.pages.open(Arc::new(Vec::new()), fake(0, 40, (4, 2)));
     ui.set_open(true);
     reader.settle();
     assert_eq!((ui.get_page(), ui.get_pages()), (0, 40));
     // Two pages fit the view. The one in view comes before the one after it.
-    assert_eq!(reader.asked(), [(1, 100), (2, 100)]);
     let fitted = reader.seen.get();
+    let across = (1440.0 * fitted.zoom).round() as u32;
+    let asked = reader.asked();
+    assert_eq!(
+        asked.iter().map(|page| page.0).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert!(asked.iter().all(|page| page.1.0 == across), "{asked:?}");
     assert_eq!(fitted.top, 0.0);
     assert!((0.5..0.55).contains(&fitted.zoom), "{fitted:?}");
 
@@ -387,9 +417,8 @@ fn a_document_scrolls_from_one_page_to_the_next() {
     assert!(scrolled.top > 1_000.0, "{scrolled:?}");
     let page = ui.get_page();
     assert!(page >= 2);
-    let middle = reader.draw()[((HEIGHT * 2 / 3) * WIDTH + WIDTH / 2) as usize];
-    assert_eq!((middle.g, middle.b), (100, 200));
-    assert!((page as u8 - 1..=page as u8 + 1).contains(&middle.r));
+    let middle = reader.unscaled();
+    assert!((page as u8 - 1..=page as u8 + 1).contains(&middle));
     for _ in 0..12 {
         reader.wheel(200.0);
     }
@@ -417,7 +446,17 @@ fn a_document_scrolls_from_one_page_to_the_next() {
     assert_eq!(ui.get_page(), 2);
     let into = zoomed.top - reader.start_of(2);
     assert!((-40.0..40.0).contains(&into), "{into}");
-    assert!(reader.asked().contains(&(2, 150)));
+    // No page is drawn twice at one zoom.
+    let sharp = (1440.0 * zoomed.zoom).round() as u32;
+    let asked = reader.asked();
+    assert!(
+        asked
+            .iter()
+            .any(|&(page, size)| page == 2 && size.0 == sharp)
+    );
+    let once = asked.iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(once.len(), asked.len(), "{asked:?}");
+    assert_eq!(reader.unscaled(), 2);
 
     // The keys scroll as soon as the document is open. The last pages can't
     // reach the top, and the buttons still go through them one by one.
@@ -443,6 +482,22 @@ fn a_document_scrolls_from_one_page_to_the_next() {
     assert_eq!(*reader.told.borrow(), ["A broken page."]);
     reader.previous();
     assert_eq!(ui.get_page(), BROKEN as i32 - 1);
+
+    // On a display at 125% pages show pixel by pixel as well, wherever the
+    // wheel leaves them.
+    let scale_factor = 1.25;
+    reader
+        .window
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+    reader
+        .window
+        .set_size(slint::PhysicalSize::new(WIDTH, HEIGHT));
+    reader.settle();
+    assert_eq!(reader.seen.get().density, scale_factor);
+    for by in [-33.0, 27.5, 101.3] {
+        reader.wheel(by);
+        reader.unscaled();
+    }
 
     // A page on its way when the preview closes doesn't come back into it.
     let there = Viewport {

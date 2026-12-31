@@ -1364,7 +1364,8 @@ document with the mouse wheel, a touchpad, a finger or the scroll bar. The
 toolbar says which page is in view, and its arrows go to the previous or next
 one. A click on the document lets Page Up, Page Down, Home, End and the up and
 down arrows scroll it, and a PDF opened from a message has them from the start.
-Only the pages near the view are drawn and kept in memory.
+Only the pages near the view are drawn and kept in memory, each with the pixels
+it shows at, so text stays sharp up to 300%.
 
 An Outlook.com or Microsoft 365 account can add its OneDrive. Choose
 **OneDrive** under the account in Files, then **Connect OneDrive**, and allow
