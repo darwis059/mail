@@ -1032,12 +1032,13 @@ fn register_unpackaged(aumid: &str, activator: GUID) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// The file with the icon of an unpackaged copy's toasts, in the user's local
-/// app data. Each app id has its own, so uninstalling the installed copy
+/// The file with the icon of an unpackaged copy's toasts, with the app's
+/// data. Each app id has its own, so uninstalling the installed copy
 /// (platform/windows/installer.iss) leaves a portable one's.
 fn picture_file(aumid: &str) -> Option<std::path::PathBuf> {
-    let directory =
-        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("flectar-mail");
+    let directory = flectar_mail_core::config::Paths::default_dirs()
+        .ok()?
+        .data_dir;
     Some(directory.join(format!("notification-icon-{aumid}.png")))
 }
 

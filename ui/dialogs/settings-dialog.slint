@@ -1596,7 +1596,7 @@ export component SettingsDialog inherits Rectangle {
     // IMAP and POP3 accounts name their servers. JMAP and Exchange accounts
     // have one address, which they can find from the email address.
     private property <bool> account_has_servers: !root.account_gmail && (root.account_protocol == "imap" || root.account_protocol == "pop3");
-    // Exchange shows among the types of a new account for testers (#809).
+    // Exchange shows among the types of a new account (#809).
     private property <bool> account_offers_exchange: !root.account_editing && ExchangeSetup.available;
     // A new Exchange account can sign in through its organization's sign-in
     // page instead of with a password, which takes the address alone.

@@ -1,0 +1,114 @@
+# The portable Windows x64 ZIP of this fork, started by hand. The program, the
+# Windows-style look and the tests are built side by side.
+name: Windows Portable
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # RUSTFLAGS replaces .cargo/config.toml, so retain its stack setting.
+  RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=/STACK:8000000"
+
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt -p flectar-mail-core -p flectar-mail --check
+      - name: Test Exchange accounts and data folders
+        run: cargo test -p flectar-mail-core --lib --locked -- exchange ews config::
+
+  build:
+    strategy:
+      matrix:
+        include:
+          - part: program
+            command: cargo build --locked --release --no-default-features --features remote-content,gpu-renderer --bin flectar-mail
+            file: flectar-mail.exe
+          - part: look
+            command: cargo rustc --locked --release --lib --crate-type cdylib --no-default-features --features remote-content,gpu-renderer,look-windows
+            file: flectar_mail.dll
+    name: build (${{ matrix.part }})
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+      - name: Build
+        run: ${{ matrix.command }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: part-${{ matrix.part }}
+          path: target/release/${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    needs: [test, build]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: parts
+      - name: Stage portable files
+        shell: pwsh
+        run: |
+          $package = 'target/package/windows'
+          New-Item -ItemType Directory -Force $package, "$package/LICENSES/Google Sans Flex", "$package/LICENSES/Noto Emoji" | Out-Null
+          python scripts/stage-pdfium.py win-x64 $package
+          if ($LASTEXITCODE -ne 0) { throw 'PDFium staging failed' }
+          python scripts/stage-dxc.py x64 $package
+          if ($LASTEXITCODE -ne 0) { throw 'DirectX Shader Compiler staging failed' }
+          Copy-Item parts/flectar-mail.exe $package
+          Copy-Item parts/flectar_mail.dll "$package/flectar-mail-look.dll"
+          Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md $package
+          Copy-Item LICENSES/* "$package/LICENSES/" -Recurse -Force
+          foreach ($font in @('google-sans-flex', 'Google Sans Flex'), @('noto-emoji', 'Noto Emoji')) {
+            Copy-Item "resources/fonts/$($font[0])/OFL.txt", "resources/fonts/$($font[0])/README.md" "$package/LICENSES/$($font[1])/"
+          }
+      - name: Check where the app keeps its data
+        run: python scripts/test-portable-data.py target/package/windows/flectar-mail.exe
+      - name: Check PDF previews
+        run: python scripts/test-pdf-preview.py target/package/windows/flectar-mail.exe
+      - name: Close the app from its window
+        run: python scripts/test-clean-exit.py target/package/windows/flectar-mail.exe
+      - name: Close the app from its window in the Windows-style look
+        run: python scripts/test-clean-exit.py target/package/windows/flectar-mail.exe --look
+      - name: Check a start in the Windows-style look that does not finish
+        run: python scripts/test-look-start-guard.py target/package/windows/flectar-mail.exe
+      - name: Write checksums
+        shell: pwsh
+        run: |
+          Set-Location target/package/windows
+          if (Test-Path data) { throw 'A profile was left in the package' }
+          Get-ChildItem -Recurse -File | ForEach-Object {
+            $name = [IO.Path]::GetRelativePath($PWD, $_.FullName).Replace('\', '/')
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $name"
+          } | Set-Content "$env:RUNNER_TEMP/SHA256SUMS.txt" -Encoding utf8NoBOM
+          Move-Item "$env:RUNNER_TEMP/SHA256SUMS.txt" .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: FlectarMail-windows-x64-portable
+          path: target/package/windows/
+          if-no-files-found: error

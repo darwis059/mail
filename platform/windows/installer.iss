@@ -86,7 +86,7 @@ Root: HKA; Subkey: "Software\Classes\CLSID\{{ED445996-CA23-4190-9817-4AABA269303
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Flectar.FlectarMail"; Flags: dontcreatekey uninsdeletekey
 
 [UninstallDelete]
-Type: files; Name: "{localappdata}\flectar-mail\notification-icon-Flectar.FlectarMail.png"
+Type: files; Name: "{app}\data\notification-icon-Flectar.FlectarMail.png"
 
 [Icons]
 Name: "{userprograms}\Flectar Mail"; Filename: "{app}\flectar-mail.exe"; AppUserModelID: "Flectar.FlectarMail"; AppUserModelToastActivatorCLSID: "ED445996-CA23-4190-9817-4AABA2693036"

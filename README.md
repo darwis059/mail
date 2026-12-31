@@ -41,6 +41,12 @@ Flectar Mail is a lightweight, native home for your email, calendars, and
 contacts. It is engineered to open instantly, stay responsive, and use a
 fraction of the memory of a typical web-based mail client.
 
+> [!NOTE]
+> This fork builds a portable Windows x64 ZIP. All app data is in `data`
+> beside `flectar-mail.exe`, and Exchange Server accounts can be added under
+> **Connect another provider**. Saved passwords stay in Windows Credential
+> Manager.
+
 ## 🎨 Looks
 
 Flectar Mail has a look of its own, the one above and in the other pictures

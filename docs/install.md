@@ -23,9 +23,10 @@ Microsoft Graph to read and send mail, even if your organization has turned
 off IMAP or SMTP AUTH. Existing accounts keep their mail protocol, including
 when you choose **Reconnect** in Settings → Accounts. If Microsoft blocks
 SMTP AUTH, [existing Microsoft IMAP accounts can send through Graph](features.md#microsoft-graph-mail).
-Exchange Server, which organizations run themselves, has no setup of its own
-yet. If yours offers IMAP or POP3 with SMTP, add it through
-**Connect another provider**.
+For Exchange Server, which organizations run themselves, choose
+**Connect another provider**, then **Exchange**. The server address can be that
+of its web mail, such as `https://mail.example.com/`, or blank to find it with
+Autodiscover. The server has to offer Exchange Web Services.
 
 Downloads from GitHub Releases and Google Play include Flectar Mail's own
 Microsoft app registration. Microsoft may show Flectar as an unverified

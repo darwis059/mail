@@ -291,7 +291,8 @@ def closed_in_order(platform, choice, guard):
 
 
 def main(platform):
-    profile = platform.tools.profile_dirs()
+    # Windows keeps the profile beside the program.
+    profile = platform.tools.profile_dirs(*sys.argv[1:] if os.name == "nt" else ())
     there = [str(path) for path in profile if path.exists()]
     if there:
         sys.exit(f"this test saves a look to start in and won't touch the profile in {', '.join(there)}")

@@ -2664,9 +2664,7 @@ It is in `flectar-mail.log`, with the part before that in
   set, and `~/.var/app/com.flectar.mail/.local/state/flectar-mail` for the
   Flatpak
 - **macOS**: `~/Library/Logs/Flectar Mail`
-- **Windows**: `%LOCALAPPDATA%\flectar-mail\logs`, or
-  `%LOCALAPPDATA%\Packages\<package family name>\LocalCache\Local\flectar-mail\logs`
-  for a new install from the Microsoft Store or a managed package
+- **Windows**: `data\logs` beside `flectar-mail.exe`
 
 Each file holds up to 512 KB and about a week. Deleting all data in Settings →
 Storage deletes them as well. On Linux and macOS, the app shows warnings and

@@ -1,5 +1,5 @@
 //! Exchange Server accounts over Exchange Web Services (#809) in the account
-//! forms: the Exchange choice, which only testers see for now, Autodiscover
+//! forms: the Exchange choice, Autodiscover
 //! for a form that leaves the server address blank, the sign-in through the
 //! organization's sign-in page, and the sign-in as the account the computer
 //! holds a Kerberos sign-in for.
@@ -43,7 +43,7 @@ pub(super) fn install(
     opener: ExternalUrlOpener,
 ) {
     let setup = app.global::<ExchangeSetup>();
-    setup.set_available(std::env::var("FLECTAR_EXCHANGE").as_deref() == Ok("1"));
+    setup.set_available(true);
     setup.on_answer(|send| {
         if let Some(answer) = ANSWER.take() {
             let _ = answer.send(send);

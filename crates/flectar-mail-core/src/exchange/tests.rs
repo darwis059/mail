@@ -489,6 +489,18 @@ fn typed_addresses_are_completed() {
             "https://mail.example.com/EWS/Exchange.asmx",
             "https://mail.example.com/EWS/Exchange.asmx",
         ),
+        (
+            "https://mail.example.com/owa/",
+            "https://mail.example.com/EWS/Exchange.asmx",
+        ),
+        (
+            "https://mail.example.com/OWA/auth/logon.aspx?replaceCurrent=1#path=/mail",
+            "https://mail.example.com/EWS/Exchange.asmx",
+        ),
+        (
+            "mail.example.com/ecp",
+            "https://mail.example.com/EWS/Exchange.asmx",
+        ),
     ] {
         assert_eq!(web_services_url(typed).unwrap(), url, "{typed}");
     }

@@ -106,7 +106,8 @@ pub struct Endpoint {
 
 /// The address of Exchange Web Services as the user typed it, completed: a
 /// server's name alone gets `https://` and the path Exchange serves them at,
-/// `/EWS/Exchange.asmx`.
+/// `/EWS/Exchange.asmx`. So does the address of its web mail or admin center,
+/// as copied from a browser.
 pub fn web_services_url(typed: &str) -> Result<String> {
     let typed = typed.trim();
     if typed.is_empty() {
@@ -121,7 +122,19 @@ pub fn web_services_url(typed: &str) -> Result<String> {
         url::Url::parse(&format!("https://{typed}"))
     }
     .map_err(|_| invalid())?;
-    if url.path() == "/" && url.query().is_none() {
+    let web_page = url
+        .path_segments()
+        .and_then(|mut segments| segments.next())
+        .is_some_and(|first| {
+            ["owa", "ecp"]
+                .iter()
+                .any(|page| first.eq_ignore_ascii_case(page))
+        });
+    if web_page {
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    if web_page || (url.path() == "/" && url.query().is_none()) {
         url.set_path("/EWS/Exchange.asmx");
     }
     Endpoint::check_url(url.as_str())?;

@@ -433,9 +433,9 @@ def maximized_scale_change(process, lines, output):
     return f"stayed maximized at {SCALE_STEPS[start + 1]}% and back at {SCALE_STEPS[start]}%, "
 
 
-def profile_dirs():
-    """The desktop profile: data under %APPDATA%, caches under %LOCALAPPDATA%."""
-    return [Path(os.environ[name]) / "flectar-mail" for name in ("APPDATA", "LOCALAPPDATA")]
+def profile_dirs(binary):
+    """The desktop profile: data, caches and logs, all beside the program."""
+    return [Path(binary).resolve().with_name("data")]
 
 
 def remove(paths):
@@ -511,7 +511,7 @@ def main(binary, mode):
     # A look chosen on the machine must not decide what the other modes test.
     environment["FLECTAR_LOOK"] = "windows" if mode == "LOOK" else "flectar"
     # Only a profile this run creates is removed, never one that was there.
-    created = [path for path in profile_dirs() if not path.exists()]
+    created = [path for path in profile_dirs(binary) if not path.exists()]
     process = subprocess.Popen(
         [binary],
         stdin=subprocess.DEVNULL,

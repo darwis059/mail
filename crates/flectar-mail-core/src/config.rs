@@ -14,7 +14,23 @@ impl Paths {
     /// Resolve desktop directories. Mobile hosts inject their sandbox paths
     /// through `Paths::new`; silently using the process working directory is
     /// never safe there.
-    #[cfg(desktop)]
+    ///
+    /// On Windows everything is in `data` beside the program, so the folder
+    /// with the program can be moved or copied as a whole.
+    #[cfg(windows)]
+    pub fn default_dirs() -> crate::error::Result<Self> {
+        Ok(Self::beside(&std::env::current_exe()?))
+    }
+
+    /// The directories of the program at `executable`, beside it.
+    #[cfg(windows)]
+    fn beside(executable: &std::path::Path) -> Self {
+        let data = executable.with_file_name("data");
+        let cache = data.join("cache");
+        Self::new(data, cache)
+    }
+
+    #[cfg(all(desktop, not(windows)))]
     pub fn default_dirs() -> crate::error::Result<Self> {
         let data_root = dirs::data_dir().ok_or_else(|| {
             crate::error::CoreError::Other(
@@ -34,13 +50,15 @@ impl Paths {
 
     /// Where the log goes, by each system's own rules: with the state of XDG's
     /// base directories, which names logs, in the Library's Logs, which the
-    /// Mac's Console reads, or in Windows' local data, which doesn't roam.
+    /// Mac's Console reads, or on Windows with the rest of the app's data.
     #[cfg(desktop)]
     pub fn log_dir() -> Option<PathBuf> {
         if cfg!(target_os = "macos") {
             dirs::home_dir().map(|home| home.join("Library/Logs/Flectar Mail"))
         } else if cfg!(target_os = "windows") {
-            dirs::data_local_dir().map(|data| data.join("flectar-mail").join("logs"))
+            Self::default_dirs()
+                .ok()
+                .map(|paths| paths.data_dir.join("logs"))
         } else {
             dirs::state_dir().map(|state| state.join("flectar-mail"))
         }
@@ -177,6 +195,24 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_data_is_beside_the_program() {
+        let paths = Paths::beside(std::path::Path::new(r"D:\Apps\Mail\flectar-mail.exe"));
+        assert_eq!(
+            paths.db_file(),
+            std::path::Path::new(r"D:\Apps\Mail\data\flectar-mail.db")
+        );
+        assert_eq!(
+            paths.temp_dir(),
+            std::path::Path::new(r"D:\Apps\Mail\data\cache\tmp")
+        );
+
+        let folder = std::env::current_exe().unwrap().with_file_name("data");
+        assert_eq!(Paths::default_dirs().unwrap().data_dir, folder);
+        assert_eq!(Paths::log_dir().unwrap(), folder.join("logs"));
+    }
 
     #[test]
     fn platform_paths_separate_durable_and_reconstructable_state() {

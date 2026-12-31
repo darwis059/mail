@@ -706,12 +706,12 @@ class ReleaseTests(unittest.TestCase):
             f'Root: HKCU; Subkey: "{key}{constant("INSTALLED_AUMID")}"; Flags: dontcreatekey uninsdeletekey\n',
             installer,
         )
-        folder, picture = re.search(
-            r'var_os\("LOCALAPPDATA"\)\?\)\.join\("([^"]+)"\);\s*Some\(directory\.join\(format!\("([^"]+)"\)\)\)', source,
-        ).groups()
+        picture = re.search(
+            r'\.data_dir;\s*Some\(directory\.join\(format!\("([^"]+)"\)\)\)', source,
+        ).group(1)
         picture = picture.replace("{aumid}", constant("INSTALLED_AUMID"))
         self.assertIn(
-            f'[UninstallDelete]\nType: files; Name: "{{localappdata}}\\{folder}\\{picture}"\n', installer,
+            f'[UninstallDelete]\nType: files; Name: "{{app}}\\data\\{picture}"\n', installer,
         )
         manifest = ET.parse(root / "platform/windows/msix/AppxManifest.xml.in").getroot()
         com = "{http://schemas.microsoft.com/appx/manifest/com/windows10}"
