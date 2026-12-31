@@ -86,8 +86,12 @@ def check_mode(binary, output, preexec):
         result = subprocess.run([binary, "--render-pdf-page"], input=struct.pack("<III", index, zoom, len(data)) + data, capture_output=True, timeout=22, preexec_fn=preexec)
         assert result.returncode == 0, (result.returncode, result.stderr.decode(errors="replace"))
         magic, count, width, height = struct.unpack("<4sIII", result.stdout[:16])
-        pixels = result.stdout[16:]
-        assert magic == b"FPD1" and count == 2
+        # The first page brings the sizes of all pages.
+        sizes = 8 * count if index == 0 else 0
+        pixels = result.stdout[16 + sizes:]
+        assert magic == b"FPD2" and count == 2
+        assert result.stdout[16:16 + sizes] == struct.pack("<ff", 200, 200) * (sizes // 8)
+        assert max(width, height) == 1440 * zoom // 100
         assert 0 < width <= 2880 and 0 < height <= 2880
         assert len(pixels) == width * height * 4
         center = pixels[(height // 2 * width + width // 2) * 4:][:4]

@@ -1359,6 +1359,13 @@ and folder in your storage it says what that is, such as **PDF document** or
 **PNG image**, and the day it last changed. A file that comes without its type,
 here or in a message, previews by the ending of its name.
 
+The preview of a PDF, in Files and in a message, scrolls through the whole
+document with the mouse wheel, a touchpad, a finger or the scroll bar. The
+toolbar says which page is in view, and its arrows go to the previous or next
+one. A click on the document lets Page Up, Page Down, Home, End and the up and
+down arrows scroll it, and a PDF opened from a message has them from the start.
+Only the pages near the view are drawn and kept in memory.
+
 An Outlook.com or Microsoft 365 account can add its OneDrive. Choose
 **OneDrive** under the account in Files, then **Connect OneDrive**, and allow
 access when Microsoft asks in the browser. Nothing is asked of OneDrive before

@@ -3,6 +3,7 @@
 use crate::document_preview::{Preview, PreviewKind, image_thumbnail, preview, preview_kind};
 use crate::documents::{DocumentFuture, run_request};
 use crate::file_kinds::{file_kind, media_essence, split_extension};
+use crate::pdf_pages::{PdfPages, Viewport};
 use crate::reader_host::{ReaderHost, ReaderKey, ReaderRef};
 use crate::ui_message::{UiMessage, translated};
 use crate::{
@@ -215,7 +216,7 @@ const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct Session {
     task: Option<tokio::task::AbortHandle>,
-    document: Option<Arc<Vec<u8>>>,
+    pages: Rc<PdfPages>,
     selected: Option<flectar_mail_core::models::AttachmentMeta>,
 }
 impl Session {
@@ -223,13 +224,13 @@ impl Session {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        self.document = None;
+        self.pages.close();
         self.selected = None;
     }
 
     /// Nothing is shown or on its way, so there is nothing left to end.
     fn is_over(&self) -> bool {
-        self.task.is_none() && self.document.is_none() && self.selected.is_none()
+        self.task.is_none() && !self.pages.is_open() && self.selected.is_none()
     }
 }
 impl Drop for Session {
@@ -246,7 +247,6 @@ fn close(ui: &MailAttachments<'_>, generation: &AtomicU64, session: &RefCell<Ses
     ui.set_image(Default::default());
     ui.set_text("".into());
     ui.set_status("".into());
-    ui.set_pages(0);
     ui.set_is_image(false);
 }
 
@@ -509,7 +509,6 @@ fn download(
 /// Name the file that the preview's dialog is about, and empty the dialog.
 fn name_file(ui: &MailAttachments<'_>, name: &str) {
     ui.set_name(name.into());
-    ui.set_pages(0);
     ui.set_image(Default::default());
     ui.set_text("".into());
     ui.set_is_image(false);
@@ -529,9 +528,47 @@ pub(crate) fn register(
     runtime: &tokio::runtime::Handle,
     documents: Arc<dyn crate::documents::DocumentProvider>,
 ) {
+    let pages = {
+        let (shown, told) = (reader.host(), reader.host());
+        PdfPages::new(
+            runtime,
+            move |document| {
+                if let Some(reader) = shown.upgrade() {
+                    let ui = reader.global::<MailAttachments>();
+                    ui.set_page(document.page);
+                    ui.set_pages(document.pages);
+                    ui.set_pages_width(document.width);
+                    ui.set_pages_height(document.height);
+                }
+            },
+            move |error| {
+                if let Some(reader) = told.upgrade() {
+                    reader.global::<MailAttachments>().set_status(error.into());
+                }
+            },
+        )
+    };
+    let ui = reader.global::<MailAttachments>();
+    ui.set_sheets(pages.sheets());
+    ui.on_show_pages({
+        let (pages, host) = (Rc::downgrade(&pages), reader.host());
+        move |top, height, zoom, gap, chosen| {
+            if let (Some(pages), Some(reader)) = (pages.upgrade(), host.upgrade()) {
+                let density = reader.window().scale_factor();
+                let view = Viewport {
+                    top,
+                    height,
+                    zoom,
+                    gap,
+                    density,
+                };
+                pages.view(view, chosen);
+            }
+        }
+    });
     let session = Rc::new(RefCell::new(Session {
         task: None,
-        document: None,
+        pages: pages.clone(),
         selected: None,
     }));
     let generation = Arc::new(AtomicU64::new(0));
@@ -664,16 +701,7 @@ pub(crate) fn register(
             ui.set_busy(false);
             match result {
                 Ok(Some(Preview::Pdf(data, page))) => {
-                    session.borrow_mut().document = Some(data);
-                    ui.set_page(page.index as i32);
-                    ui.set_pages(page.count as i32);
-                    ui.set_image(slint::Image::from_rgba8(
-                        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                            &page.pixels,
-                            page.width,
-                            page.height,
-                        ),
-                    ));
+                    pages.open(data, page);
                     ui.set_is_image(true);
                 }
                 Ok(Some(Preview::Image(data, w, h))) => {
@@ -795,7 +823,7 @@ pub(crate) fn register(
             let message = reader.global::<EmailReader>().get_message_id();
             // A profile switch may happen before the watch's next check.
             // Never use a retained attachment ID with a different Core.
-            if (action == "page" || action == "download-current")
+            if action == "download-current"
                 && !context
                     .borrow()
                     .as_ref()
@@ -807,7 +835,7 @@ pub(crate) fn register(
             // A message-list chip offers the first file of a conversation
             // that may not be open, so its file comes from the list rows.
             let listed = matches!(action.as_str(), "preview-listed" | "download-listed");
-            let selected = if action == "page" || action == "download-current" {
+            let selected = if action == "download-current" {
                 session.borrow().selected.clone()
             } else {
                 value.parse::<i64>().ok().and_then(|id| {
@@ -882,21 +910,14 @@ pub(crate) fn register(
             if ui.get_busy() {
                 return;
             }
-            let page = value.parse::<u32>().unwrap_or(0);
-            if action == "page" && page >= ui.get_pages().max(0) as u32 {
-                return;
-            }
-            if !matches!(action.as_str(), "preview" | "page") {
+            if action != "preview" {
                 return;
             }
             let revision = generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let data = session.borrow().document.clone();
             hold(&core, message, &selected);
-            if action != "page" {
-                core.ask_for_credentials_again();
-                name_file(&ui, &name);
-                session.borrow_mut().document = None;
-            }
+            core.ask_for_credentials_again();
+            name_file(&ui, &name);
+            session.borrow().pages.close();
             ui.set_open(true);
             ui.set_busy(true);
             ui.set_status("".into());
@@ -904,12 +925,6 @@ pub(crate) fn register(
             let sender = sender.clone();
             let task = handle.spawn(async move {
                 let result: Result<Option<Preview>, String> = async {
-                    if action == "page" {
-                        let data = data.ok_or("PDF preview has been closed")?;
-                        return crate::pdf_preview::render(data.clone(), page, 200)
-                            .await
-                            .map(|page| Some(Preview::Pdf(data, page)));
-                    }
                     // A winmail.dat opens as the files inside it, and an
                     // Outlook message file as the message it holds, which
                     // then list in its place (#257). One holding none is a

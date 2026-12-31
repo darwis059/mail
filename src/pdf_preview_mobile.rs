@@ -4,7 +4,7 @@
 //! parsing and individual render operations are not forcibly interruptible.
 //! The engine stays loaded after first use; documents, bitmaps and input bytes
 //! are dropped after each job. No form environment, JavaScript or XFA is started.
-use super::{MAX_DOCUMENT_BYTES, Page, dimensions};
+use super::{MAX_DOCUMENT_BYTES, MAX_PAGES, Page, dimensions};
 use pdfium_render::prelude::*;
 use std::{
     path::PathBuf,
@@ -125,9 +125,8 @@ fn page_dimensions(width: f32, height: f32, zoom: u32) -> Result<(u32, u32), Str
     }
     let width = f64::from(width);
     let height = f64::from(height);
-    let scale = (f64::from(1024 * zoom / 100) / width)
-        .min(f64::from(MOBILE_EDGE) / height)
-        .min(f64::from(MOBILE_EDGE) / width);
+    // The zoom goes by the longest side, so a tall page grows with it too.
+    let scale = f64::from((1024 * zoom / 100).min(MOBILE_EDGE)) / width.max(height);
     let w = (width * scale).round().clamp(1.0, f64::from(MOBILE_EDGE)) as u32;
     let h = (height * scale).round().clamp(1.0, f64::from(MOBILE_EDGE)) as u32;
     Ok((w, h))
@@ -210,6 +209,20 @@ fn render_page(
         if count <= 0 || index >= count as u32 {
             return Err("PDF page out of range.".into());
         }
+        if count as u32 > MAX_PAGES {
+            return Err("This PDF exceeds the preview limit. Download it to view locally.".into());
+        }
+        let mut sizes = Vec::new();
+        for page in 0..if index == 0 { count } else { 0 } {
+            cancellation.check()?;
+            // It stays zero for a page that can't be measured.
+            let mut size = FS_SIZEF {
+                width: 0.0,
+                height: 0.0,
+            };
+            bindings.FPDF_GetPageSizeByIndexF(document.0, page, &mut size);
+            sizes.push((size.width, size.height));
+        }
         let raw = bindings.FPDF_LoadPage(document.0, index as i32);
         if raw.is_null() {
             return Err("Unable to read this PDF page.".into());
@@ -274,6 +287,7 @@ fn render_page(
             height,
             count: count as u32,
             index,
+            sizes,
         })
     }
 }
@@ -363,6 +377,7 @@ mod tests {
                 let page = render(data.clone(), index, zoom).await.unwrap();
                 assert_eq!(page.count, 2);
                 assert_eq!(page.index, index);
+                assert_eq!(page.sizes.len(), if index == 0 { 2 } else { 0 });
                 let center =
                     (page.height as usize / 2 * page.width as usize + page.width as usize / 2) * 4;
                 let expected = if index == 0 {

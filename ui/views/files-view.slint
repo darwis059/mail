@@ -12,7 +12,7 @@ import { ActionButtons } from "../components/action-buttons.slint";
 import { Button } from "../components/button.slint";
 import { ConfirmationDialog } from "../components/confirmation-dialog.slint";
 import { DetailEmptyState } from "../components/detail-empty-state.slint";
-import { AccountRow } from "../models.slint";
+import { AccountRow, PdfSheet } from "../models.slint";
 import { DialogArea } from "../components/window-backdrop.slint";
 import { DrawerSettingsItem, SidebarGroupLabel, SidebarItem, SidebarSectionHeader } from "../components/sidebar-controls.slint";
 import { SidebarStyle } from "../components/sidebar-row.slint";
@@ -115,7 +115,13 @@ export global FilesUi {
     in-out property <bool> pdf-supported: true;
     in-out property <int> pdf-page: 0;
     in-out property <int> pdf-pages: 0;
-    in-out property <int> pdf-zoom: 100;
+    in-out property <float> pdf-width;
+    in-out property <float> pdf-height;
+    in-out property <[PdfSheet]> pdf-sheets;
+    // What the preview shows of the pages (DocumentPreview, view-pages).
+    callback show-pdf-pages(float, float, float, float, int);
+    // Another PDF is there to show, or none any more.
+    callback pdf-changed();
     in-out property <image> preview-image;
     in-out property <bool> preview-is-image: false;
     in-out property <bool> preview-open: false;
@@ -923,11 +929,12 @@ export component FilesView inherits Rectangle {
                 if FilesUi.preview-open && FilesUi.busy : Text { vertical-stretch: 0; text: FilesUi.transfer-status != "" ? FilesUi.transfer-status : @tr("Loading preview…"); color: AppTheme.secondary; wrap: word-wrap; }
                 if FilesUi.preview-open && FilesUi.activity-open : Button { vertical-stretch: 0; text: @tr("Clear displayed activity"); enabled: !FilesUi.busy; clicked => { FilesUi.command("clear-notifications", "", ""); } }
                 if FilesUi.preview-open && FilesUi.preview-is-image : DocumentPreview {
-                    compact: root.compact; busy: FilesUi.busy; source: FilesUi.preview-image;
+                    compact: root.compact; source: FilesUi.preview-image;
                     page: FilesUi.pdf-page; pages: FilesUi.pdf-pages;
-                    raster-zoom: FilesUi.pdf-pages > 0 ? 2 : 1;
+                    pages-width: FilesUi.pdf-width; pages-height: FilesUi.pdf-height;
+                    sheets: FilesUi.pdf-sheets;
                     document-revision: FilesUi.selected;
-                    render-page(page, zoom) => { FilesUi.command("pdf-page", "" + page, "200"); }
+                    view-pages(top, height, zoom, gap, chosen) => { FilesUi.show-pdf-pages(top, height, zoom, gap, chosen); }
                 }
                 if FilesUi.preview-open && !FilesUi.preview-is-image : TextPreview { compact: root.compact; text: FilesUi.preview-text; }
                 if root.single-surface && FilesUi.preview-open && FilesUi.status != "" : Text { vertical-stretch: 0; text: FilesUi.status; color: AppTheme.secondary; wrap: word-wrap; font-size: TypeScale.caption; }

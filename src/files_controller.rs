@@ -4,6 +4,7 @@ use crate::date_format::{self, DateFormats, DateStyle};
 use crate::document_preview::{Preview, preview};
 use crate::documents::safe_name;
 use crate::file_kinds;
+use crate::pdf_pages::{PdfPages, Viewport};
 use crate::ui_message::{UiMessage, translated};
 use crate::{AppWindow, FileDay, FileRow, FilesUi, InboxState, OperationRow};
 use chrono::{Datelike, NaiveDate};
@@ -66,7 +67,54 @@ pub(crate) fn register(
             ..Default::default()
         },
     )));
-    let pdf_document = Arc::new(std::sync::Mutex::new(None::<Arc<Vec<u8>>>));
+    let pages = {
+        let (shown, told) = (app.as_weak(), app.as_weak());
+        PdfPages::new(
+            runtime,
+            move |document| {
+                if let Some(app) = shown.upgrade() {
+                    let ui = app.global::<FilesUi>();
+                    ui.set_pdf_page(document.page);
+                    ui.set_pdf_pages(document.pages);
+                    ui.set_pdf_width(document.width);
+                    ui.set_pdf_height(document.height);
+                }
+            },
+            move |error| {
+                if let Some(app) = told.upgrade() {
+                    app.global::<FilesUi>().set_status(error.into());
+                }
+            },
+        )
+    };
+    app.global::<FilesUi>().set_pdf_sheets(pages.sheets());
+    app.global::<FilesUi>().on_show_pdf_pages({
+        let (pages, window) = (pages.clone(), app.as_weak());
+        move |top, height, zoom, gap, chosen| {
+            if let Some(app) = window.upgrade() {
+                let density = app.window().scale_factor();
+                let view = Viewport {
+                    top,
+                    height,
+                    zoom,
+                    gap,
+                    density,
+                };
+                pages.view(view, chosen);
+            }
+        }
+    });
+    // A document on its way from the task that read it to `pages`, which stays
+    // on this thread. Without one the callback closes what is open.
+    let pdf_document = Arc::new(std::sync::Mutex::new(None::<PdfDocument>));
+    let arrived = pdf_document.clone();
+    app.global::<FilesUi>().on_pdf_changed(move || {
+        let document = arrived.lock().unwrap().take();
+        match document {
+            Some((data, page)) => pages.open(data, page),
+            None => pages.close(),
+        }
+    });
     let weak = app.as_weak();
     let inbox = Rc::clone(state);
     let handle = runtime.clone();
@@ -80,7 +128,6 @@ pub(crate) fn register(
     let account_state = state.clone();
     let account_pending = pending.clone();
     let account_generation = generation.clone();
-    let account_pdf = pdf_document.clone();
     let epoch = account_epoch.clone();
     let previous_accounts = Rc::new(RefCell::new(Vec::<i64>::new()));
     let window = app.as_weak();
@@ -100,7 +147,6 @@ pub(crate) fn register(
         if let Some(task) = account_pending.borrow_mut().take() {
             task.abort();
         }
-        *account_pdf.lock().unwrap() = None;
         if let Some(app) = window.upgrade() {
             reset_profile(&app);
         }
@@ -152,8 +198,7 @@ pub(crate) fn register(
                 if let Some(task) = pending.borrow_mut().take() { task.abort(); }
                 ui.set_busy(false);
             }
-            *pdf_document.lock().unwrap() = None;
-            ui.set_pdf_pages(0);
+            ui.invoke_pdf_changed();
             ui.set_preview_image(slint::Image::default());
             ui.set_preview_text("".into());
             ui.set_preview_open(false);
@@ -181,8 +226,7 @@ pub(crate) fn register(
                 if let Some(task) = pending.borrow_mut().take() { task.abort(); }
                 ui.set_busy(false);
             }
-            *pdf_document.lock().unwrap() = None;
-            ui.set_pdf_pages(0);
+            ui.invoke_pdf_changed();
             ui.set_preview_image(slint::Image::default());
             ui.set_preview_text("".into());
             return;
@@ -249,8 +293,7 @@ pub(crate) fn register(
             ui.set_dialog("".into());
             ui.set_preview_open(false);
             ui.set_preview_image(slint::Image::default());
-            ui.set_pdf_pages(0);
-            *pdf_document.lock().unwrap() = None;
+            ui.invoke_pdf_changed();
         }
         if matches!(action.as_str(), "preview" | "details" | "notifications" | "clear-notifications") {
             ui.set_preview_image(slint::Image::default());
@@ -260,11 +303,8 @@ pub(crate) fn register(
             ui.set_preview_open(true);
         }
         if matches!(action.as_str(), "preview" | "details" | "notifications" | "clear-notifications") {
-            ui.set_pdf_pages(0);
-            ui.set_pdf_zoom(100);
-            *pdf_document.lock().unwrap() = None;
+            ui.invoke_pdf_changed();
         }
-        let pdf_source = pdf_document.lock().unwrap().clone();
         let pdf_document = pdf_document.clone();
         let selected = if action.as_str() == "enter" {
             a.parse::<i32>().unwrap_or_else(|_| ui.get_selected())
@@ -318,7 +358,7 @@ pub(crate) fn register(
         progress.reset();
         ui.set_transfer_status("".into());
         let progress=progress.clone();
-        preview_pending.store(matches!(action.as_str(), "preview" | "pdf-page" | "details" | "notifications" | "clear-notifications"), std::sync::atomic::Ordering::SeqCst);
+        preview_pending.store(matches!(action.as_str(), "preview" | "details" | "notifications" | "clear-notifications"), std::sync::atomic::Ordering::SeqCst);
         let preview_pending = preview_pending.clone();
         ui.set_list_loading(list_loading);
         ui.set_busy(true);
@@ -371,11 +411,6 @@ pub(crate) fn register(
                 Ok(None) if matches!(action.as_str(), "upload" | "replace") => {
                     Ok(Output::Status(UiMessage::plain("File selection cancelled.")))
                 }
-                Ok(_) if action == "pdf-page" => match (pdf_source, a.parse::<u32>(), b.parse::<u32>()) {
-                    (Some(data), Ok(index), Ok(zoom)) => crate::pdf_preview::render(data.clone(), index, zoom).await
-                        .map(|page| Output::Preview(Preview::Pdf(data, page))),
-                    _ => Err("Select a PDF to preview.".into()),
-                },
                 Ok(document) => {
                     let auth_error = if onedrive_oauth {
                         match dir.account_id() {
@@ -468,7 +503,7 @@ pub(crate) fn register(
                 if action == "more" || result.is_ok() {
                     ui.set_pagination_failed(action == "more" && result.is_err());
                 }
-                if result.is_ok() && !matches!(action.as_str(), "preview" | "pdf-page" | "details" | "download" | "notifications" | "clear-notifications" | "transfers") {
+                if result.is_ok() && !matches!(action.as_str(), "preview" | "details" | "download" | "notifications" | "clear-notifications" | "transfers") {
                     ui.set_content_revision(ui.get_content_revision().wrapping_add(1));
                 }
                 let show_preview = |preview: Preview| {
@@ -486,11 +521,8 @@ pub(crate) fn register(
                             ui.set_preview_is_image(false);
                         }
                         Preview::Pdf(data, page) => {
-                            *pdf_document.lock().unwrap() = Some(data);
-                            ui.set_pdf_page(page.index as i32);
-                            ui.set_pdf_pages(page.count as i32);
-                            let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&page.pixels, page.width, page.height);
-                            ui.set_preview_image(slint::Image::from_rgba8(buffer));
+                            *pdf_document.lock().unwrap() = Some((data, page));
+                            ui.invoke_pdf_changed();
                             ui.set_preview_is_image(true);
                         }
                         Preview::Image(data, w, h) => {
@@ -541,8 +573,11 @@ pub(crate) fn register(
                     },
                 }
                 if let Some(fresh) = fresh {
-                    *pdf_document.lock().unwrap() = None;
-                    ui.set_pdf_pages(0);
+                    // Another version of a document takes its place, and is
+                    // read on from where the old one was.
+                    if !matches!(&fresh, Ok(Output::Preview(Preview::Pdf(..)))) {
+                        ui.invoke_pdf_changed();
+                    }
                     match fresh {
                         Ok(Output::Preview(preview)) => show_preview(preview),
                         Ok(Output::Described(description)) => {
@@ -552,7 +587,6 @@ pub(crate) fn register(
                         _ => close_preview(&ui),
                     }
                 } else if gone && !ui.get_activity_open() {
-                    *pdf_document.lock().unwrap() = None;
                     close_preview(&ui);
                 }
                 preview_pending.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -646,8 +680,11 @@ fn close_preview(ui: &FilesUi<'_>) {
     ui.set_preview_open(false);
     ui.set_preview_text("".into());
     ui.set_preview_image(slint::Image::default());
-    ui.set_pdf_pages(0);
+    ui.invoke_pdf_changed();
 }
+
+/// A PDF and its first page.
+type PdfDocument = (Arc<Vec<u8>>, crate::pdf_preview::Page);
 
 enum Output {
     Operations(Vec<files::store::Operation>),
@@ -952,8 +989,7 @@ fn reset_profile(app: &AppWindow) {
     ui.set_selected_account_id(-1);
     ui.set_storage_account(0);
     ui.set_selected(-1);
-    ui.set_pdf_pages(0);
-    ui.set_pdf_zoom(100);
+    ui.invoke_pdf_changed();
     ui.set_pagination_failed(false);
     ui.set_busy(false);
     ui.set_list_loading(false);

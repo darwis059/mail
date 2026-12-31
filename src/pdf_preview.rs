@@ -11,7 +11,14 @@ pub(crate) const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 /// The longest side of a preview bitmap, for PDF pages and pictures alike.
 pub(crate) const MAX_EDGE: u32 = 2880;
 #[cfg(desktop)]
-const MAGIC: &[u8; 4] = b"FPD1";
+/// The longest side of a page at 100%.
+#[cfg(desktop)]
+pub(crate) const PAGE_EDGE: u32 = 1440;
+#[cfg(mobile)]
+pub(crate) const PAGE_EDGE: u32 = 1024;
+/// A preview of a longer document would spend too long on its page sizes.
+const MAX_PAGES: u32 = 20_000;
+const MAGIC: &[u8; 4] = b"FPD2";
 /// The argument that starts the desktop executable as the PDF worker.
 #[cfg(desktop)]
 const WORKER: &str = "--render-pdf-page";
@@ -23,6 +30,8 @@ pub(crate) struct Page {
     pub height: u32,
     pub count: u32,
     pub index: u32,
+    /// The width and height of every page, which only the first page brings.
+    pub sizes: Vec<(f32, f32)>,
 }
 
 fn dimensions(width: u32, height: u32) -> Result<usize, String> {
@@ -91,6 +100,23 @@ pub(crate) async fn render(data: Arc<Vec<u8>>, index: u32, zoom: u32) -> Result<
         if &header[..4] != MAGIC || count == 0 || index >= count {
             return Err("Invalid response from the PDF renderer.".into());
         }
+        if count > MAX_PAGES {
+            return Err("This PDF exceeds the preview limit. Download it to view locally.".into());
+        }
+        let mut sizes = vec![0u8; if index == 0 { count as usize * 8 } else { 0 }];
+        output
+            .read_exact(&mut sizes)
+            .await
+            .map_err(|e| e.to_string())?;
+        let sizes = sizes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|size| {
+                let side = |start| f32::from_le_bytes(size[start..start + 4].try_into().unwrap());
+                (side(0), side(4))
+            })
+            .collect();
         let mut pixels = vec![0u8; dimensions(width, height)?];
         output
             .read_exact(&mut pixels)
@@ -105,6 +131,7 @@ pub(crate) async fn render(data: Arc<Vec<u8>>, index: u32, zoom: u32) -> Result<
             height,
             count,
             index,
+            sizes,
         })
     };
     tokio::time::timeout(std::time::Duration::from_secs(20), work)
@@ -190,11 +217,26 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
     if index >= count {
         return Err("PDF page out of range".into());
     }
+    // Past the limit the app refuses the document by its count alone.
+    let mut sizes = Vec::new();
+    if index == 0 && count <= MAX_PAGES {
+        for page in document.pages().as_range() {
+            // One the app can't use stands for a page that can't be measured.
+            let (width, height) = document
+                .pages()
+                .page_size(page)
+                .map_or((0.0, 0.0), |size| (size.width().value, size.height().value));
+            sizes.extend_from_slice(&width.to_le_bytes());
+            sizes.extend_from_slice(&height.to_le_bytes());
+        }
+    }
     let page = document.pages().get(index.try_into()?)?;
+    // The zoom goes by the longest side, so a tall page grows with it too.
+    let edge = (PAGE_EDGE * zoom / 100).min(MAX_EDGE) as i32;
     let config = PdfRenderConfig::new()
-        .set_target_width((1440 * zoom / 100) as i32)
-        .set_maximum_width(MAX_EDGE as i32)
-        .set_maximum_height(MAX_EDGE as i32);
+        .set_target_width(edge)
+        .set_maximum_width(edge)
+        .set_maximum_height(edge);
     let bitmap = page.render_with_config(&config)?;
     let (width, height) = (bitmap.width() as u32, bitmap.height() as u32);
     let expected = dimensions(width, height)?;
@@ -207,6 +249,7 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
     for value in [count, width, height] {
         output.write_all(&value.to_le_bytes())?;
     }
+    output.write_all(&sizes)?;
     output.write_all(&pixels)?;
     output.flush()?;
     Ok(())

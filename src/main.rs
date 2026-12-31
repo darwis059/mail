@@ -154,6 +154,7 @@ pub use privacy_consent::PrivacyConsent;
 mod oauth_browser;
 mod older_encryption;
 mod open_messages;
+mod pdf_pages;
 pub mod pdf_preview;
 mod photo_shrink;
 mod plain_text_view;
